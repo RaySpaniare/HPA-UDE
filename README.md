@@ -117,8 +117,10 @@ different location, pass its path explicitly with `--checkpoint`.
 python evaluate.py \
   --data_dir /path/to/data \
   --checkpoint checkpoints/best_model.pth \
+  --spinup_days 365 \
   --device cuda
 ```
+For the final performance assessment reported in the manuscript, the full year 2015 is treated as the spin-up period (--spinup_days 365), and evaluation metrics are calculated over 2016–2019.
 
 Evaluation outputs are written to `results/`, including
 `metrics_summary.csv`, `metrics_summary.parquet`, and, unless disabled,
