@@ -44,7 +44,9 @@ def calc_mass_conservation_loss(
     delta_s = pred_sm[:, 1:] - pred_sm[:, :-1]
 
     # flux balance（Unit: mm/day）
-    flux_balance = p[:, :-1] - e_act[:, :-1] - d_term[:, :-1]
+    if delta_s.numel() == 0:
+        return pred_sm.sum() * 0
+    flux_balance = p[:, 1:] - e_act[:, 1:] - d_term[:, 1:]
     
     return F.mse_loss(delta_s, flux_balance)
 
@@ -70,8 +72,8 @@ def calc_flux_boundary_loss(
 def calc_weighted_huber_loss(
     pred: torch.Tensor,
     obs: torch.Tensor,
-    huber_beta: float = 2.0,
-    delta_alpha: float = 0.05,
+    huber_beta: float,
+    delta_alpha: float,
 ) -> torch.Tensor:
     """
     Rate of Change Weighted Huber Loss（Dynamic Weighting + Gradient Focus）
@@ -83,10 +85,7 @@ def calc_weighted_huber_loss(
         pred: Predicted value (B, T) or (B, T, 1) in mm
         obs: Observed value (B, T) or (B, T, 1), unit: mm
         huber_beta: Huber threshold（mm dimension）
-                    2.0mm ≈ 2.5% of typical SM range (0-80mm), reasonable small/large error cutoff
         delta_alpha: rate of change weighted intensity（mm dimension）
-                    0.05：Typical daily variation value: 0-10mm/day,
-                    Weight range = [1, 1+0.05×10] = [1, 1.5x]，Stable and non-explosive
     """
     if pred.dim() == 3:
         pred = pred.squeeze(-1)

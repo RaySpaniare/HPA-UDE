@@ -12,7 +12,6 @@ Core optimizations:
 5. Gradient accumulation support.
 """
 import argparse
-import glob
 import os
 import platform
 import time
@@ -26,23 +25,12 @@ from torch.amp import GradScaler  # pyright: ignore[reportPrivateImportUsage]
 from torch.utils.data import DataLoader
 
 from dataset import SpatioTemporalDataset, get_dataloaders
-from dataset_config import STATIC_COLS
+from dataset_config import STATIC_COLS, load_settings
 from model import HPA_UDE_Model
 from preload import get_dataloaders_preloaded
 from sklearn.preprocessing import StandardScaler
 from trainers import finetune_one_epoch, validate_one_epoch
 from utils import ensure_dir
-
-
-def _default_data_dir() -> str:
-    """Find a default data directory by searching annual parquet files."""
-    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    matches = sorted(
-        glob.glob(os.path.join(repo_root, "**", "Soil_Moisture_Data_2015.parquet"), recursive=True)
-    )
-    if matches:
-        return os.path.dirname(matches[0])
-    return os.path.join(repo_root, "data")
 
 
 def save_loss_curves(loss_df: pd.DataFrame, results_dir: str) -> None:
@@ -101,36 +89,37 @@ def main() -> None:
     - Use stratified hold-out split (60%/20%/20%).
     """
     parser = argparse.ArgumentParser(description="Train HPA-UDE Model (Physics Prior Direct Finetuning)")
-    parser.add_argument("--data_dir", type=str, default=_default_data_dir())
-    parser.add_argument("--batch_size", type=int, default=128)
-    parser.add_argument("--num_workers", type=int, default=4)
-    parser.add_argument("--epochs", type=int, default=100, help="Training epochs")
-    parser.add_argument("--lr", type=float, default=1e-4, help="Learning rate")
-    parser.add_argument("--weight_decay", type=float, default=1e-5)
-    parser.add_argument("--spinup_days", type=int, default=60)
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--output_dir", required=True)
+    parser.add_argument("--data_dir", type=str, required=True)
+    parser.add_argument("--batch_size", type=int, required=True)
+    parser.add_argument("--num_workers", type=int, required=True)
+    parser.add_argument("--epochs", type=int, required=True, help="Training epochs")
+    parser.add_argument("--lr", type=float, required=True, help="Learning rate")
+    parser.add_argument("--weight_decay", type=float, required=True)
+    parser.add_argument("--spinup_days", type=int, required=True)
+    parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
-    parser.add_argument("--lambda_mass", type=float, default=0.001)
-    parser.add_argument("--lambda_flux", type=float, default=0.001)
+    parser.add_argument("--lambda_mass", type=float, required=True)
+    parser.add_argument("--lambda_flux", type=float, required=True)
     parser.add_argument(
         "--lambda_mono",
         type=float,
-        default=0.0,
-        help="Weight for KAN monotonicity loss (0 disables, recommended: 0.01)",
+        required=True,
+        help="Weight for KAN monotonicity loss (zero disables it)",
     )
-    parser.add_argument("--physics_warmup", type=int, default=5, help="Epochs of pure MSE before physics losses")
+    parser.add_argument("--physics_warmup", type=int, required=True, help="Epochs of pure MSE before physics losses")
     parser.add_argument("--no_amp", action="store_true", help="Disable automatic mixed precision (enabled by default)")
     parser.add_argument("--use_compile", action="store_true", help="Enable torch.compile (requires PyTorch 2.0+)")
     parser.add_argument("--use_preload", action="store_true", help="Preload data to GPU (recommend >= 8GB VRAM)")
-    parser.add_argument("--accum_steps", type=int, default=1, help="Gradient accumulation steps")
+    parser.add_argument("--accum_steps", type=int, required=True, help="Gradient accumulation steps")
     args = parser.parse_args()
 
     set_seed(args.seed)
 
-    # Initialize model (physics priors already embedded in GeoHyperNet)
+    # Initialize model (GeoHyperNet reads physics priors from external configuration)
     # static_dim=13: [Soil(5), Terrain(2), LonLat(2), Cluster(4)]
     # dynamic_dim=9: [Pre, PET, LST, LAI, Pre_lag1, PET_lag1, DOY_sin, DOY_cos, Year_norm]
-    model = HPA_UDE_Model(static_dim=13, dynamic_dim=9, hidden_dim=64)
+    model = HPA_UDE_Model(static_dim=13, dynamic_dim=9)
     device = torch.device(args.device)
     model.to(device)
 
@@ -143,13 +132,6 @@ def main() -> None:
     print(f"   Physics: λ_mass={args.lambda_mass}, λ_flux={args.lambda_flux}, λ_mono={args.lambda_mono}")
     print(f"   Batch: {args.batch_size} | Accum: {args.accum_steps} | Effective: {args.batch_size * args.accum_steps}")
     print(f"   Physics warmup: {args.physics_warmup} epochs (MSE only)")
-    print("\n📌 Physics Prior Bias (from K-means clustering, logit-space):")
-    print("   C1 (transition):     K_sat=0.0,  S_max=0.0,  c_exp=0.0")
-    print("   C2 (dry-hot/clayey): K_sat=-1.0, S_max=+1.5, c_exp=+0.5")
-    print("   C3 (transition):     K_sat=0.0,  S_max=0.0,  c_exp=0.0")
-    print("   C4 (humid/sandy):    K_sat=+1.0, S_max=-1.0, c_exp=-0.5")
-    print("   (K_sat/c_exp use softplus activation, S_max uses sigmoid)")
-
     # Modular torch.compile to avoid dynamic-control-flow blockers.
     if args.use_compile and hasattr(torch, "compile"):
         print("\n🚀 Enabling torch.compile (modular)...")
@@ -167,9 +149,9 @@ def main() -> None:
         amp_type = "bfloat16" if torch.cuda.is_bf16_supported() else "float16"
         print(f"🚀 AMP enabled ({amp_type})!")
 
-    checkpoints_dir = os.path.join(os.path.dirname(__file__), "checkpoints")
+    checkpoints_dir = os.path.join(args.output_dir, "checkpoints")
     ensure_dir(checkpoints_dir)
-    results_dir = os.path.join(os.path.dirname(__file__), "results")
+    results_dir = os.path.join(args.output_dir, "results")
     ensure_dir(results_dir)
     best_path = os.path.join(checkpoints_dir, "best_model.pth")
 
@@ -193,7 +175,6 @@ def main() -> None:
         train_loader.dataset.dynamic_scaler.mean_,  # pyright: ignore[reportAttributeAccessIssue]
         train_loader.dataset.dynamic_scaler.scale_,  # pyright: ignore[reportAttributeAccessIssue]
     )
-    print(f"📏 SM p95 (reference) = {train_loader.dataset.sm_scale:.4f} mm")  # pyright: ignore[reportAttributeAccessIssue]
 
     # ========== Training ==========
     print("\n" + "=" * 60)
@@ -205,8 +186,12 @@ def main() -> None:
         lr=args.lr,
         weight_decay=args.weight_decay,
     )
+    optimization = load_settings("optimization")
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode="max", factor=0.5, patience=8, min_lr=1e-6
+        optimizer, mode="max",
+        factor=optimization["scheduler_factor"],
+        patience=optimization["scheduler_patience"],
+        min_lr=optimization["min_lr"],
     )
 
     best_r2, no_improve = -float("inf"), 0
@@ -272,7 +257,7 @@ def main() -> None:
             if no_improve % 10 == 0:
                 print(f"  ⚠️ No improvement for {no_improve} epochs (LR={lr:.2e})")
 
-        if lr <= 1e-6 and no_improve >= 15:
+        if lr <= optimization["min_lr"] and no_improve >= optimization["early_stop_patience"]:
             print(f"\n🛑 Early stopping at epoch {epoch}!")
             break
 

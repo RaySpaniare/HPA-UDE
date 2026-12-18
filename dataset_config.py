@@ -1,5 +1,6 @@
 """Dataset configuration: field definitions, constants, and data structures."""
-import glob
+import json
+from pathlib import Path
 import os
 from dataclasses import dataclass
 from typing import Dict, Optional
@@ -24,21 +25,14 @@ STATIC_COLS = [
 ]
 
 
-def _resolve_cluster_csv_path() -> str:
-    """Resolve cluster CSV path from env override or workspace search."""
-    env_path = os.environ.get("HPA_UDE_CLUSTER_CSV", "").strip()
-    if env_path:
-        return env_path
-
-    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    matches = sorted(
-        glob.glob(os.path.join(repo_root, "**", "Clustering_Results.csv"), recursive=True)
-    )
-    return matches[0] if matches else "Clustering_Results.csv"
+def load_settings(section: str) -> dict:
+    """Read an experiment section from the external configuration."""
+    path = os.environ.get("HPA_UDE_CONFIG")
+    if not path:
+        raise ValueError("Set HPA_UDE_CONFIG to an external JSON configuration file.")
+    return json.loads(Path(path).read_text(encoding="utf-8-sig"))[section]
 
 
-# Cluster results CSV path (K=4)
-CLUSTER_CSV_PATH = _resolve_cluster_csv_path()
 N_CLUSTERS = 4  # Number of clusters
 
 # Dynamic variables: 4 original + 2 lagged = 6 normalized columns
@@ -84,7 +78,5 @@ class DataStore:
     temporal_enc_dict: Dict[int, np.ndarray]
     # Target sequence dict: gid -> (T, 1)
     y_dict: Dict[int, np.ndarray]
-    # 95th percentile of SM (used for s_max initialization)
-    sm_p95: float
     # Cluster label dict: gid -> cluster_id (0-3)
     cluster_dict: Optional[Dict[int, int]] = None

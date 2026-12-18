@@ -14,7 +14,6 @@ from sklearn.preprocessing import StandardScaler
 from torch.utils.data import DataLoader, Dataset
 
 from dataset_config import (
-    CLUSTER_CSV_PATH,
     COLUMN_ALIASES,
     DYNAMIC_COLS,
     DYNAMIC_COLS_RAW,
@@ -24,11 +23,11 @@ from dataset_config import (
     STATIC_COLS,
     TARGET_COL,
     DataStore,
+    load_settings,
 )
 
 # Global cache to avoid repeatedly reading the same annual parquet files.
 _DATA_CACHE: Dict[str, DataStore] = {}
-SM_TO_MM_SCALE = 100.0
 
 
 def _load_parquet_files(data_dir: str, year_range: Tuple[int, int]) -> pd.DataFrame:
@@ -41,8 +40,8 @@ def _load_parquet_files(data_dir: str, year_range: Tuple[int, int]) -> pd.DataFr
         if not os.path.exists(file_path):
             raise FileNotFoundError(f"Missing parquet file: {file_path}")
         df_year = pd.read_parquet(file_path)
-        df_year = df_year.fillna(0).replace([np.inf, -np.inf], 0)
         num_cols = df_year.select_dtypes(include=[np.number]).columns
+        num_cols = num_cols.difference(["Grid_ID"])
         df_year[num_cols] = df_year[num_cols].astype(np.float32, copy=False)
         frames.append(df_year)
 
@@ -52,17 +51,26 @@ def _load_parquet_files(data_dir: str, year_range: Tuple[int, int]) -> pd.DataFr
     return df
 
 
-def _build_store(data_dir: str, year_range: Tuple[int, int]) -> DataStore:
+def get_data_store(data_dir: str, year_range: Tuple[int, int]) -> DataStore:
     """Build DataStore with in-memory cache plus on-disk pickle cache."""
-    cache_version = "sm_mm_v1"
-    cache_key = f"{data_dir}|{year_range[0]}-{year_range[1]}|{cache_version}"
+    data = load_settings("data")
+    sm_scale = float(data["sm_to_mm_scale"])
+    if not 0 < sm_scale < float("inf"):
+        raise ValueError("sm_to_mm_scale must be positive and finite.")
+    cluster_path = os.path.abspath(os.environ["HPA_UDE_CLUSTER_CSV"])
+    input_paths = [cluster_path] + [
+        os.path.abspath(os.path.join(data_dir, f"Soil_Moisture_Data_{year}.parquet"))
+        for year in range(year_range[0], year_range[1] + 1)
+    ]
+    if len(input_paths) == 1:
+        raise ValueError("year_start must be no later than year_end.")
+    identities = [(path, os.stat(path).st_mtime_ns, os.path.getsize(path)) for path in input_paths]
+    cache_key = repr(("finite_daily_v1", sm_scale, identities))
     if cache_key in _DATA_CACHE:
         return _DATA_CACHE[cache_key]
 
     # Disk cache
-    cache_hash = hashlib.md5(
-        f"{data_dir}_{year_range}_{cache_version}".encode()
-    ).hexdigest()[:8]
+    cache_hash = hashlib.sha256(cache_key.encode()).hexdigest()[:16]
     cache_path = os.path.join(data_dir, f"_cache_store_{cache_hash}.pkl")
 
     if os.path.exists(cache_path):
@@ -94,19 +102,21 @@ def _build_store(data_dir: str, year_range: Tuple[int, int]) -> DataStore:
     if missing:
         raise ValueError(f"Missing columns: {sorted(missing)}")
 
-    df[DYNAMIC_COLS_RAW + [TARGET_COL]] = df[DYNAMIC_COLS_RAW + [TARGET_COL]].fillna(
-        0.0
-    )
-
-    # Unit unification: convert volumetric SM (~0-1) to water depth in mm (0-10 cm layer).
-    # Example: 0.2 -> 20 mm (multiply by 100 mm).
-    df[TARGET_COL] = (df[TARGET_COL].astype(np.float32) * SM_TO_MM_SCALE).astype(
-        np.float32
-    )
+    numeric = STATIC_COLS + DYNAMIC_COLS_RAW + [TARGET_COL]
+    if df.empty or df["Grid_ID"].isna().any() or df["Date"].isna().any():
+        raise ValueError("Daily parquet requires nonempty rows with valid grid IDs and dates.")
+    if not np.isfinite(df[numeric].to_numpy()).all() or (df[TARGET_COL] < 0).any():
+        raise ValueError("Drivers, static features and soil moisture must be finite; soil moisture must be nonnegative.")
+    df[TARGET_COL] = (df[TARGET_COL] * sm_scale).astype(np.float32)
 
     # ---- Generate lagged variables ----
     print("🔧 Generating lag variables (Pre_lag1, PET_lag1)...")
     df = df.sort_values(["Grid_ID", "Date"])
+    date_steps = df.groupby("Grid_ID")["Date"].diff().dropna()
+    if not date_steps.eq(pd.Timedelta(days=1)).all() or df.groupby("Grid_ID")["Date"].size().nunique() != 1:
+        raise ValueError("Daily data must contain unique, contiguous dates of equal length for all grids.")
+    if df.groupby("Grid_ID")["Date"].min().nunique() != 1:
+        raise ValueError("Daily sequences must start on the same date across all grids.")
     df["Pre_lag1"] = (
         df.groupby("Grid_ID")["Pre"].shift(1).fillna(0.0).astype(np.float32)
     )
@@ -153,24 +163,13 @@ def _build_store(data_dir: str, year_range: Tuple[int, int]) -> DataStore:
 
     del dynamic_df_sorted, dyn_vals_all, y_vals_all, temporal_enc_all
 
-    # SM 95th percentile (used for physical parameter initialization).
-    sm_values = df[TARGET_COL].values
-    sm_values = sm_values[sm_values > 0]
-    sm_p95 = float(np.percentile(sm_values, 95)) if len(sm_values) > 0 else 0.5
-    print(f"📊 Data stats: SM 95th percentile = {sm_p95:.4f}")
-
-    # ---- Load cluster labels ----
-    cluster_dict: Dict[int, int] = {}
-    if os.path.exists(CLUSTER_CSV_PATH):
-        print(f"🔗 Loading cluster labels from {CLUSTER_CSV_PATH}...")
-        cluster_df = pd.read_csv(CLUSTER_CSV_PATH)
-        gids = cluster_df["Grid_ID"].values.astype(int)
-        clusters = (cluster_df["Cluster"].values - 1).astype(int)
-        cluster_dict = dict(zip(gids, clusters))
-        print(f"   ✓ Loaded {len(cluster_dict)} cluster labels (K={N_CLUSTERS})")
-    else:
-        print(f"⚠️ Cluster CSV not found: {CLUSTER_CSV_PATH}, using zeros.")
-        cluster_dict = {int(gid): 0 for gid in grid_ids}
+    cluster_df = pd.read_csv(cluster_path).set_index("Grid_ID")
+    if not cluster_df.index.is_unique:
+        raise ValueError("Cluster CSV contains duplicate grid IDs.")
+    clusters = cluster_df["Cluster"].reindex(grid_ids)
+    if not clusters.isin(range(1, N_CLUSTERS + 1)).all():
+        raise ValueError("Cluster CSV must supply a valid one-based cluster for every grid.")
+    cluster_dict = (clusters.astype(int) - 1).to_dict()
 
     store = DataStore(
         df=df,
@@ -180,7 +179,6 @@ def _build_store(data_dir: str, year_range: Tuple[int, int]) -> DataStore:
         dyn_dict=dyn_dict,
         temporal_enc_dict=temporal_enc_dict,
         y_dict=y_dict,
-        sm_p95=sm_p95,
         cluster_dict=cluster_dict,
     )
 
@@ -208,7 +206,7 @@ class SpatioTemporalDataset(Dataset):
     def __init__(
         self,
         data_dir: str,
-        year_range: Tuple[int, int] = (2015, 2019),
+        year_range: Optional[Tuple[int, int]] = None,
         mode: str = "train",
         grid_ids: Optional[Sequence[int]] = None,
         static_scaler: Optional[StandardScaler] = None,
@@ -218,7 +216,10 @@ class SpatioTemporalDataset(Dataset):
         self.year_range = year_range
         self.mode = mode
 
-        self.store = _build_store(data_dir, year_range)
+        if year_range is None:
+            data = load_settings("data")
+            year_range = (data["year_start"], data["year_end"])
+        self.store = get_data_store(data_dir, year_range)
         self.static_df = self.store.static_df
 
         if grid_ids is None:
@@ -272,8 +273,6 @@ class SpatioTemporalDataset(Dataset):
 
         # sm_scale is exposed for model/evaluation reference only; y is not normalized.
         # y always remains in mm physical units, consistent with ODE output.
-        _raw_p95 = float(self.store.sm_p95)
-        self.sm_scale: float = _raw_p95 if _raw_p95 > 0 else 1.0
 
     def __len__(self) -> int:
         return len(self.grid_ids)
@@ -315,16 +314,22 @@ def get_dataloaders(
     data_dir: str,
     batch_size: int = 64,
     num_workers: int = 4,
-    test_ratio: float = 0.2,
-    val_ratio: float = 0.2,
-    seed: int = 42,
+    test_ratio: Optional[float] = None,
+    val_ratio: Optional[float] = None,
+    seed: Optional[int] = None,
 ) -> Tuple[DataLoader, DataLoader, DataLoader]:
     """
-    Build stratified hold-out dataloaders (Train 60% / Val 20% / Test 20%).
+    Build stratified hold-out dataloaders using external split fractions.
 
     Stratification uses Cluster ID so each subset retains all cluster types
     with matched proportions.
     """
+    settings = load_settings("stratified_split")
+    test_ratio = settings["test_fraction"] if test_ratio is None else test_ratio
+    val_ratio = settings["validation_fraction"] if val_ratio is None else val_ratio
+    seed = settings["seed"] if seed is None else seed
+    if not (0 < test_ratio and 0 < val_ratio and test_ratio + val_ratio < 1):
+        raise ValueError("Test and validation fractions must be positive and sum to less than one.")
     base_dataset = SpatioTemporalDataset(data_dir=data_dir, mode="train")
     grid_ids = np.asarray(base_dataset.grid_ids)
 

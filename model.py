@@ -1,10 +1,11 @@
 """
 HPA-UDE main model.
 
-Includes: GeoHyperNet (static hyper-network), _ODEFunc (ODE RHS),
-and HPA_UDE_Model (end-to-end model).
+Includes the static hyper-network and end-to-end daily model.
 """
 from typing import Optional, Tuple
+
+from dataset_config import load_settings
 
 import torch
 import torch.nn.functional as F
@@ -21,53 +22,14 @@ from model_components import (
     euler_integrate_jit,
 )
 
-# Try loading torchdiffeq for adjoint ODE solving.
-try:
-    from torchdiffeq import odeint_adjoint as odeint  # type: ignore[import-not-found]
-
-    _HAS_TORCHDIFFEQ = True
-except Exception:
-    _HAS_TORCHDIFFEQ = False
-
-
 class GeoHyperNet(nn.Module):
-    """
-    Four-branch static encoder with terrain modulation:
-    soil + terrain(gating) + location + cluster conditioning.
-
-    Input layout: [Soil(5), Terrain(2), LonLat(2), Cluster(4)] = 13 dims.
-
-    Physics-prior injection strategy (manual logit-bias initialization):
-    Based on K-means hydro-functional zones, inject logit-space biases:
-    - C1 (transition):       K_sat=0.0,  S_max=0.0,  c_exp=0.0
-    - C2 (dry-hot/clayey):   K_sat=-1.0, S_max=+1.5, c_exp=+0.5
-    - C3 (transition):       K_sat=0.0,  S_max=0.0,  c_exp=0.0
-    - C4 (humid/sandy):      K_sat=+1.0, S_max=-1.0, c_exp=-0.5
-    """
-
-    # ===== Physics-prior bias table (from K-means analysis) =====
-    # Important: K_sat and c_exp use softplus and are sensitive to logit bias.
-    #   softplus(+1.0)*50 ≈ 65 mm/day (reasonable for sandy soils)
-    #   softplus(-1.0)*50 ≈ 16 mm/day (reasonable for clayey soils)
-    #   softplus(+0.5)*5+3 ≈ 7.6      (sandy c_exp)
-    #   softplus(-0.5)*5+3 ≈ 5.2      (clayey c_exp)
-    # S_max still uses sigmoid.
-    # Order: [K_sat, S_max, c_exp]
-    # Cluster IDs are zero-based: C1=0, C2=1, C3=2, C4=3.
-    CLUSTER_PHYSICS_BIAS = torch.tensor(
-        [
-            [0.0, 0.0, 0.0],  # C1: transition - neutral
-            [-1.0, 1.5, 0.5],  # C2: dry-hot/clayey - low K, high S, slow drainage
-            [0.0, 0.0, 0.0],  # C3: transition - neutral
-            [1.0, -1.0, -0.5],  # C4: humid/sandy - high K, low S, fast drainage
-        ],
-        dtype=torch.float32,
-    )
+    """Static encoder with external cluster physics priors."""
 
     def __init__(
         self,
         in_dim: int,
         hidden_dim: int,
+        physics: dict,
         soil_dim: int = 5,  # Clay, Sand, BD, OC, Porosity
         terrain_dim: int = 2,  # Dem, Slope
         lonlat_dim: int = 2,  # Lon, Lat
@@ -76,7 +38,11 @@ class GeoHyperNet(nn.Module):
         super().__init__()
 
         # Register physics bias buffer (no gradient updates).
-        self.register_buffer("cluster_physics_bias", self.CLUSTER_PHYSICS_BIAS.clone())
+        bias = torch.as_tensor(physics["cluster_physics_bias"], dtype=torch.float32)
+        if bias.shape != (cluster_dim, 3) or not torch.isfinite(bias).all():
+            raise ValueError("cluster_physics_bias must contain a finite row per cluster and three columns.")
+        self.register_buffer("cluster_physics_bias", bias)
+        self.physics = physics
 
         # Explicit slices for robust indexing.
         self.soil_slice = slice(0, soil_dim)
@@ -180,16 +146,15 @@ class GeoHyperNet(nn.Module):
         # logits -> absolute units (mm / mm·day^-1)
         # ================================================================
 
-        # 1) K_sat (mm/day): positive via softplus, then clamp for safety
-        k_sat_raw = F.softplus(theta_logits[:, 0:1]) * 50.0
-        k_sat = torch.clamp(k_sat_raw, min=0.01, max=500.0)
-
-        # 2) S_max (mm): constrained to (10, 90)
-        s_max = torch.sigmoid(theta_logits[:, 1:2]) * 80.0 + 10.0
-
-        # 3) c_exp (dimensionless): broad safety range [1, 30]
-        c_exp_raw = F.softplus(theta_logits[:, 2:3]) * 5.0 + 3.0
-        c_exp = torch.clamp(c_exp_raw, min=1.0, max=30.0)
+        settings = self.physics
+        k_sat = (F.softplus(theta_logits[:, 0:1]) * settings["ksat_scale"]).clamp(
+            *settings["ksat_bounds"]
+        )
+        low, high = settings["capacity_bounds"]
+        s_max = low + torch.sigmoid(theta_logits[:, 1:2]) * (high - low)
+        c_exp = (
+            F.softplus(theta_logits[:, 2:3]) * settings["exponent_scale"] + settings["exponent_offset"]
+        ).clamp(*settings["exponent_bounds"])
 
         theta_phy = torch.cat([k_sat, s_max, c_exp], dim=-1)
 
@@ -199,52 +164,6 @@ class GeoHyperNet(nn.Module):
         return theta_phy, gamma, beta
 
 
-class _ODEFunc(nn.Module):
-    """ODE right-hand side: dS/dt = P - E_act - D."""
-
-    def __init__(
-        self,
-        p: torch.Tensor,
-        pet: torch.Tensor,
-        alpha: torch.Tensor,
-        d_nn: torch.Tensor,
-        k_sat: torch.Tensor,
-        s_max: torch.Tensor,
-        c_exp: torch.Tensor,
-    ) -> None:
-        super().__init__()
-        self.p = p
-        self.pet = pet
-        self.alpha = alpha
-        self.d_nn = d_nn
-        self.k_sat = k_sat
-        self.s_max = s_max
-        self.c_exp = c_exp
-        self.steps = p.size(1)
-
-    def _interp(self, seq: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
-        # Linear interpolation for continuous-time driver/flux estimation.
-        t_clamped = torch.clamp(t, 0, self.steps - 1)
-        t0 = torch.floor(t_clamped).long()
-        t1 = torch.clamp(t0 + 1, max=self.steps - 1)
-        w = (t_clamped - t0.float()).unsqueeze(-1)
-        v0 = seq[:, t0]
-        v1 = seq[:, t1]
-        return v0 * (1.0 - w) + v1 * w
-
-    def forward(self, t: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
-        p = self._interp(self.p, t)
-        pet = self._interp(self.pet, t)
-        alpha = self._interp(self.alpha, t)
-        d_nn = self._interp(self.d_nn, t)
-
-        # Actual ET = PET * efficiency
-        e_act = pet * alpha
-        # Drainage = K_sat * (S/Smax)^c + neural correction
-        d_term = self.k_sat * torch.pow(torch.clamp(s / self.s_max, 0.0, 1.2), self.c_exp) + d_nn
-        return p - e_act - d_term
-
-
 class HPA_UDE_Model(nn.Module):
     """HPA-UDE: static hyper-network + temporal KAN + FiLM backbone + physical ODE."""
 
@@ -252,7 +171,7 @@ class HPA_UDE_Model(nn.Module):
         self,
         static_dim: int = 13,
         dynamic_dim: int = 9,  # 6 meteo + 3 temporal raw [DOY_sin, DOY_cos, Year_norm]
-        hidden_dim: int = 64,
+        hidden_dim: Optional[int] = None,
         meteo_dim: int = 6,  # normalized meteorological feature dimensions
         temporal_raw_dim: int = 3,  # raw temporal feature dimensions
         temporal_embed_dim: int = 4,  # temporal KAN embedding output dimensions
@@ -260,22 +179,36 @@ class HPA_UDE_Model(nn.Module):
         dyn_scale: Optional[torch.Tensor] = None,
     ) -> None:
         super().__init__()
-        self.hypernet = GeoHyperNet(static_dim, hidden_dim)
+        model = load_settings("model")
+        physics = model["physics"]
+        hidden_dim = model["hidden_dim"] if hidden_dim is None else hidden_dim
+        for key in ("ksat_bounds", "capacity_bounds", "exponent_bounds"):
+            low, high = physics[key]
+            if not 0 < low < high < float("inf"):
+                raise ValueError(f"{key} must contain ascending positive finite bounds.")
+        for key in ("ksat_scale", "exponent_scale", "maximum_neural_drainage"):
+            if not 0 < physics[key] < float("inf"):
+                raise ValueError(f"{key} must be positive and finite.")
+        if not 0 <= physics["initial_storage_fraction"] <= 1:
+            raise ValueError("initial_storage_fraction must be between zero and one.")
+        self.initial_storage_fraction = physics["initial_storage_fraction"]
+        self.mask_ratio = model["mask_ratio"]
+        self.hypernet = GeoHyperNet(static_dim, hidden_dim, physics)
         self.temporal_encoder = TemporalKANEncoder(
             in_dim=temporal_raw_dim,
-            hidden_dim=16,
+            hidden_dim=model["temporal_hidden_dim"],
             out_dim=temporal_embed_dim,
         )
         backbone_in_dim = meteo_dim + temporal_embed_dim
         self.backbone = FiLMFluxNN(backbone_in_dim, hidden_dim)
         self.pretrain_head = ReconstructionHead(hidden_dim, meteo_dim)  # reconstruct meteo only
-        self.physics_head = PhysicsHead(hidden_dim)
+        self.physics_head = PhysicsHead(hidden_dim, physics["maximum_neural_drainage"])
         self.dynamic_dim = dynamic_dim
         self.meteo_dim = meteo_dim
         self.temporal_raw_dim = temporal_raw_dim
 
         # Residual compensation branch: start near zero so ODE dominates early.
-        self.res_weight = nn.Parameter(torch.tensor(-3.0))
+        self.res_weight = nn.Parameter(torch.tensor(float(model["residual_logit_init"])))
         self.residual_head = nn.Sequential(
             nn.Linear(hidden_dim, hidden_dim // 2),
             nn.SiLU(),
@@ -306,7 +239,7 @@ class HPA_UDE_Model(nn.Module):
         self.dyn_mean.copy_(dyn_mean_t)
         self.dyn_scale.copy_(dyn_scale_t)
 
-    def _mask_inputs(self, x_dyn: torch.Tensor, mask_ratio: float = 0.5) -> torch.Tensor:
+    def _mask_inputs(self, x_dyn: torch.Tensor, mask_ratio: float) -> torch.Tensor:
         # Self-supervised masking to simulate missing drivers.
         if mask_ratio <= 0:
             return x_dyn
@@ -325,7 +258,7 @@ class HPA_UDE_Model(nn.Module):
         s_max: torch.Tensor,
         s0: torch.Tensor,
         c_exp: torch.Tensor,
-    ) -> torch.Tensor:
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Explicit Euler integration using JIT implementation."""
         k_sat_1d = k_sat.squeeze(-1)
         s_max_1d = s_max.squeeze(-1)
@@ -353,9 +286,9 @@ class HPA_UDE_Model(nn.Module):
 
         Unit conventions:
           p, pet            mm/day  (de-normalized Pre_lag1/PET_lag1)
-          k_sat             mm/day  softplus*50
-          s_max             mm      [10, 90]
-          c_exp             unitless softplus*5+3
+          k_sat             mm/day
+          s_max             mm
+          c_exp             unitless
           s_seq / pred_phy  mm      ODE integration result
           pred_sm           mm      pred_phy + residual correction
           e_act, d_term     mm/day  (flux_terms)
@@ -377,7 +310,7 @@ class HPA_UDE_Model(nn.Module):
         # 2) Pretraining: masked reconstruction of dynamic drivers
         if mode == "pretrain":
             x_meteo = x_dyn[..., : self.meteo_dim]
-            x_meteo_masked = self._mask_inputs(x_meteo, mask_ratio=0.5)
+            x_meteo_masked = self._mask_inputs(x_meteo, mask_ratio=self.mask_ratio)
             # Temporal signals are not masked.
             x_temporal_raw = x_dyn[..., self.meteo_dim :]
             x_temporal_embed = self.temporal_encoder(x_temporal_raw)
@@ -405,41 +338,23 @@ class HPA_UDE_Model(nn.Module):
         p = F.relu(p)
         pet = F.relu(pet)
 
-        # Initial storage: use 0.5*Smax when unknown
         if y_initial is None:
-            s0 = 0.5 * s_max.squeeze(-1)
+            s0 = self.initial_storage_fraction * s_max.squeeze(-1)
         else:
-            s0 = y_initial.squeeze(-1)
+            s0 = y_initial.reshape(-1)
 
-        # 4) ODE solving: prefer adjoint when requested
         if adjoint:
-            if not _HAS_TORCHDIFFEQ:
-                raise RuntimeError("torchdiffeq is required for adjoint integration.")
-            t = torch.arange(x_dyn.size(1), device=x_dyn.device, dtype=x_dyn.dtype)
-            func = _ODEFunc(
-                p,
-                pet,
-                alpha_et.squeeze(-1),
-                d_nn.squeeze(-1),
-                k_sat.squeeze(-1),
-                s_max.squeeze(-1),
-                c_exp.squeeze(-1),
-            )
-            s_seq = odeint(func, s0, t, method="euler")
-            s_seq = s_seq.transpose(0, 1)
-            s_seq = F.relu(s_seq - 0.01) + 0.01
-            s_seq = torch.minimum(s_seq, s_max * 1.2)
-        else:
-            s_seq = self._integrate_euler(
-                p,
-                pet,
-                alpha_et.squeeze(-1),
-                d_nn.squeeze(-1),
-                k_sat,
-                s_max,
-                s0,
-                c_exp,
-            )
+            raise ValueError("Daily conservative integration uses direct autograd; set adjoint=False.")
+        s_seq, flux_terms = self._integrate_euler(
+            p.float(),
+            pet.float(),
+            alpha_et.squeeze(-1).float(),
+            d_nn.squeeze(-1).float(),
+            k_sat.float(),
+            s_max.float(),
+            s0.float(),
+            c_exp.float(),
+        )
 
         # 5) Residual compensation: physics baseline + data-driven correction
         pred_phy = s_seq.unsqueeze(-1)  # (B, T, 1), mm
@@ -447,13 +362,8 @@ class HPA_UDE_Model(nn.Module):
         pred_sm = pred_phy + torch.sigmoid(self.res_weight) * res_correction
 
         # 6) Optional mechanism analysis outputs
+        pred_sm = torch.minimum(pred_sm.clamp_min(0), s_max.unsqueeze(1))
         if return_flux:
-            e_act = pet.unsqueeze(-1) * alpha_et  # mm/day
-            d_term = k_sat.unsqueeze(1) * torch.pow(
-                torch.clamp(s_seq.unsqueeze(-1) / s_max.unsqueeze(1), 0.0, 1.2),
-                c_exp.unsqueeze(1),
-            ) + d_nn
-            flux_terms = torch.cat([e_act, d_term], dim=-1)
             return pred_sm, pred_phy, theta_phy, flux_terms
 
         return pred_sm, pred_phy, theta_phy

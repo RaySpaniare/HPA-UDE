@@ -1,21 +1,5 @@
 # -*- coding: utf-8 -*-
-r'''
-@File    :   buffered_spatial_holdout.py
-@Time    :   2026-06-27
-@Desc    :   Run five-fold spatial-block holdout validation for HPA-UDE without
-             changing the model architecture, input variables, loss functions,
-             optimizer, learning-rate schedule, spin-up period, or metrics. Grid
-             cells are ordered along the dominant spatial extent and divided into
-             contiguous blocks. In each fold, one block is held out for testing,
-             the adjacent block is used for validation, and the remaining blocks
-             are used for training. Static and dynamic scalers are fitted only on
-             training grid cells. The script reuses the repository's dataset,
-             model, trainer, and evaluation modules and writes fold-specific
-             checkpoints, predictions, metrics, and summary tables.
-@Notice  :   Paths default to locations relative to this script. Use --data_dir
-             and --output_root to override them. Use --prepare_only to inspect the
-             spatial partition without training the model.
-'''
+"""Train and evaluate on distance-buffered spatial grid holdouts."""
 import argparse
 import json
 import platform
@@ -28,6 +12,7 @@ from typing import Dict, List, Sequence, Tuple
 import numpy as np
 import pandas as pd
 import torch
+from scipy.spatial import cKDTree
 from sklearn.preprocessing import StandardScaler
 from torch.amp import GradScaler, autocast
 from torch.utils.data import DataLoader
@@ -35,10 +20,6 @@ from torch.utils.data import DataLoader
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 ORIGINAL_PROJECT_DIR = SCRIPT_DIR
-OUTPUT_ROOT = SCRIPT_DIR
-DEFAULT_DATA_DIR = SCRIPT_DIR / "data"
-N_SPATIAL_BLOCKS = 5
-ORIGINAL_TRAIN_SPINUP_DAYS = 60
 
 
 class CleanTextStream:
@@ -80,8 +61,8 @@ sys.stderr = CleanTextStream(sys.stderr)
 if str(ORIGINAL_PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(ORIGINAL_PROJECT_DIR))
 
-from dataset import SpatioTemporalDataset  # noqa: E402  # pyright: ignore[reportMissingImports]
-from dataset_config import DYNAMIC_COLS, STATIC_COLS  # noqa: E402  # pyright: ignore[reportMissingImports]
+from dataset import SpatioTemporalDataset, get_data_store  # noqa: E402  # pyright: ignore[reportMissingImports]
+from dataset_config import DYNAMIC_COLS, STATIC_COLS, DataStore, load_settings  # noqa: E402  # pyright: ignore[reportMissingImports]
 from evaluate import IndexedDataset, evaluate_and_save  # noqa: E402  # pyright: ignore[reportMissingImports]
 from model import HPA_UDE_Model  # noqa: E402  # pyright: ignore[reportMissingImports]
 from train import save_loss_curves, set_seed  # noqa: E402  # pyright: ignore[reportMissingImports]
@@ -124,36 +105,35 @@ def fit_dynamic_scaler_from_store(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Spatial block holdout validation for HPA-UDE.")
-    parser.add_argument("--data_dir", type=str, default=str(DEFAULT_DATA_DIR))
-    parser.add_argument("--output_root", type=str, default=str(OUTPUT_ROOT))
-    parser.add_argument("--batch_size", type=int, default=128)
-    parser.add_argument("--num_workers", type=int, default=4)
-    parser.add_argument("--epochs", type=int, default=100)
-    parser.add_argument("--lr", type=float, default=1e-4)
-    parser.add_argument("--weight_decay", type=float, default=1e-5)
+    parser.add_argument("--data_dir", type=str, required=True)
+    parser.add_argument("--output_root", type=str, required=True)
+    parser.add_argument("--batch_size", type=int)
+    parser.add_argument("--num_workers", type=int)
+    parser.add_argument("--epochs", type=int)
+    parser.add_argument("--lr", type=float)
+    parser.add_argument("--weight_decay", type=float)
     parser.add_argument(
         "--spinup_days",
         type=int,
-        default=ORIGINAL_TRAIN_SPINUP_DAYS,
-        help="Spin-up days aligned with the current default in train.py.",
+        help="Number of initial days excluded from scoring.",
     )
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--seed", type=int)
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
-    parser.add_argument("--lambda_mass", type=float, default=0.001)
-    parser.add_argument("--lambda_flux", type=float, default=0.001)
-    parser.add_argument("--lambda_mono", type=float, default=0.0)
-    parser.add_argument("--physics_warmup", type=int, default=5)
+    parser.add_argument("--lambda_mass", type=float)
+    parser.add_argument("--lambda_flux", type=float)
+    parser.add_argument("--lambda_mono", type=float)
+    parser.add_argument("--physics_warmup", type=int)
     parser.add_argument("--no_amp", action="store_true")
     parser.add_argument("--use_compile", action="store_true")
-    parser.add_argument("--accum_steps", type=int, default=1)
+    parser.add_argument("--accum_steps", type=int)
     parser.add_argument(
         "--batch_benchmark_sizes",
         type=int,
-        nargs="*",
-        default=[64, 128, 256, 512, 1024, 2048, 4096],
+        nargs="+",
+        default=None,
     )
-    parser.add_argument("--batch_benchmark_warmup_steps", type=int, default=1)
-    parser.add_argument("--batch_benchmark_timed_steps", type=int, default=3)
+    parser.add_argument("--batch_benchmark_warmup_steps", type=int)
+    parser.add_argument("--batch_benchmark_timed_steps", type=int)
     parser.add_argument("--skip_batch_benchmark", action="store_true")
     parser.add_argument("--force_batch_benchmark", action="store_true")
     parser.add_argument("--benchmark_only", action="store_true")
@@ -162,36 +142,58 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Record benchmark only; do not replace formal training batch_size.",
     )
-    parser.add_argument("--year_start", type=int, default=2015)
-    parser.add_argument("--year_end", type=int, default=2019)
-    parser.add_argument("--n_blocks", type=int, default=N_SPATIAL_BLOCKS)
+    parser.add_argument("--year_start", type=int, required=True)
+    parser.add_argument("--year_end", type=int, required=True)
+    parser.add_argument("--n_blocks", type=int, required=True)
     parser.add_argument("--folds", type=int, nargs="*", default=None)
     parser.add_argument("--prepare_only", action="store_true")
     parser.add_argument("--force_rebuild_splits", action="store_true")
     parser.add_argument("--skip_timeseries", action="store_true")
-    return parser.parse_args()
+    parser.add_argument("--buffer-km", "--buffer_km", type=float, required=True)
+    args = parser.parse_args()
+    if not args.prepare_only:
+        settings = load_settings("spatial_training")
+        for key in (
+            "batch_size", "num_workers", "epochs", "lr", "weight_decay", "spinup_days",
+            "seed", "lambda_mass", "lambda_flux", "lambda_mono", "physics_warmup", "accum_steps",
+        ):
+            if getattr(args, key) is None:
+                setattr(args, key, settings[key])
+    if not args.prepare_only and not args.skip_batch_benchmark:
+        if not args.batch_benchmark_sizes or args.batch_benchmark_warmup_steps is None or not args.batch_benchmark_timed_steps:
+            parser.error("Provide benchmark sizes and step counts, or set --skip_batch_benchmark.")
+    return args
 
 
 def adjust_num_workers(num_workers: int) -> int:
     return 0 if platform.system().lower().startswith("win") else num_workers
 
 
-def build_grid_metadata(base_dataset: SpatioTemporalDataset) -> pd.DataFrame:
-    meta = base_dataset.static_df.loc[:, ["Lon", "Lat"]].copy()
+def build_grid_metadata(store: DataStore) -> pd.DataFrame:
+    meta = store.static_df.loc[:, ["Lon", "Lat"]].copy()
     meta.insert(0, "Grid_ID", meta.index.astype(np.int64))
     meta["Cluster_ID"] = [
-        int(base_dataset.store.cluster_dict.get(int(gid), -1)) for gid in meta["Grid_ID"]
+        int(store.cluster_dict.get(int(gid), -1)) for gid in meta["Grid_ID"]
     ]
     return meta.reset_index(drop=True)
 
 
 def assign_spatial_blocks(meta_df: pd.DataFrame, n_blocks: int) -> pd.DataFrame:
     """Order grid cells along the dominant spatial extent and form contiguous blocks."""
-    if n_blocks < 2:
-        raise ValueError("n_blocks must be at least 2.")
+    if not 3 <= n_blocks <= len(meta_df):
+        raise ValueError("n_blocks must be at least three and no larger than the number of grids.")
+    if not meta_df["Grid_ID"].is_unique:
+        raise ValueError("Spatial metadata must have unique grid IDs.")
     meta = meta_df.copy()
     lon = meta["Lon"].to_numpy(dtype=np.float64)
     lat = meta["Lat"].to_numpy(dtype=np.float64)
+    if not (np.isfinite(lon).all() and np.isfinite(lat).all() and
+            (np.abs(lon) <= 180).all() and (np.abs(lat) <= 90).all()):
+        raise ValueError("Spatial coordinates must be valid longitude and latitude in degrees.")
+    # Unwrap around the circular mean to keep antimeridian neighbors close.
+    lon_rad = np.deg2rad(lon)
+    center = np.rad2deg(np.arctan2(np.sin(lon_rad).mean(), np.cos(lon_rad).mean()))
+    lon = (lon - center + 180) % 360 - 180
     x = (lon - np.nanmean(lon)) * 111.32 * np.cos(np.deg2rad(float(np.nanmean(lat))))
     y = (lat - np.nanmean(lat)) * 110.57
     score = x if np.nanmax(x) - np.nanmin(x) >= np.nanmax(y) - np.nanmin(y) else y
@@ -205,47 +207,52 @@ def assign_spatial_blocks(meta_df: pd.DataFrame, n_blocks: int) -> pd.DataFrame:
 
 
 def create_or_load_splits(
-    base_dataset: SpatioTemporalDataset,
+    store: DataStore,
     output_root: Path,
     n_blocks: int,
     force_rebuild: bool,
+    buffer_km: float,
 ) -> Tuple[pd.DataFrame, Dict[int, Dict[str, np.ndarray]]]:
+    """Build folds with a minimum spherical distance between all three partitions."""
+    earth_radius_km = 6371.0088
+    if not 0 < buffer_km < np.pi * earth_radius_km:
+        raise ValueError("buffer_km must be positive and less than half Earth's circumference.")
     splits_dir = output_root / "splits"
-    ensure_dir(str(splits_dir))
+    splits_dir.mkdir(parents=True, exist_ok=True)
     block_path = splits_dir / "spatial_blocks.csv"
     split_path = splits_dir / "spatial_block_holdout_splits.csv"
+    meta = assign_spatial_blocks(build_grid_metadata(store), n_blocks)
+    lon, lat = np.deg2rad(meta[["Lon", "Lat"]].to_numpy()).T
+    xyz = np.column_stack((np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat)))
+    radius = 2 * np.sin(buffer_km / (2 * earth_radius_km))
+    blocks = meta["Spatial_Block"].to_numpy()
+    rows = []
+    for fold in range(n_blocks):
+        test = blocks == fold
+        validation_block = blocks == (fold + 1) % n_blocks
+        test_distance = cKDTree(xyz[test]).query(xyz)[0]
+        val = validation_block & (test_distance > radius)
+        if not val.any():
+            raise ValueError(f"Spatial buffer leaves fold {fold} without validation grids.")
+        val_distance = cKDTree(xyz[val]).query(xyz)[0]
+        train = ~(test | validation_block) & (test_distance > radius) & (val_distance > radius)
+        if not train.any():
+            raise ValueError(f"Spatial buffer leaves fold {fold} without training grids.")
+        frame = meta.drop(columns="Spatial_Score").copy()
+        frame.insert(0, "Fold", fold)
+        frame["Split"] = np.select([test, val, train], ["Test", "Val", "Train"], default="Buffer")
+        frame["Buffer_km"] = float(buffer_km)
+        rows.append(frame)
+    split_df = pd.concat(rows, ignore_index=True)
 
-    if block_path.exists() and split_path.exists() and not force_rebuild:
-        meta = pd.read_csv(block_path)
-        split_df = pd.read_csv(split_path)
-    else:
-        meta = assign_spatial_blocks(build_grid_metadata(base_dataset), n_blocks)
-        rows: List[Dict[str, object]] = []
-        for fold in range(n_blocks):
-            test_block = fold
-            val_block = (fold + 1) % n_blocks
-            for _, row in meta.iterrows():
-                block = int(row["Spatial_Block"])
-                if block == test_block:
-                    split = "Test"
-                elif block == val_block:
-                    split = "Val"
-                else:
-                    split = "Train"
-                rows.append(
-                    {
-                        "Fold": fold,
-                        "Grid_ID": int(row["Grid_ID"]),
-                        "Split": split,
-                        "Spatial_Block": block,
-                        "Lon": float(row["Lon"]),
-                        "Lat": float(row["Lat"]),
-                        "Cluster_ID": int(row["Cluster_ID"]),
-                    }
-                )
-        split_df = pd.DataFrame(rows)
-        meta.to_csv(block_path, index=False, encoding="utf-8-sig")
-        split_df.to_csv(split_path, index=False, encoding="utf-8-sig")
+    split_files = ((block_path, meta), (split_path, split_df))
+    for path, expected in split_files:
+        serialized = expected.to_csv(index=False, lineterminator="\n")
+        if path.exists() and path.read_text(encoding="utf-8-sig") != serialized:
+            if not force_rebuild or any(output_root.glob("fold_*/checkpoints/*.pth")):
+                raise ValueError(f"Existing split differs from current inputs: {path}. Use a new output root.")
+    for path, expected in split_files:
+        expected.to_csv(path, index=False, encoding="utf-8-sig", lineterminator="\n")
 
     summary = (
         split_df.groupby(["Fold", "Split"])
@@ -275,16 +282,16 @@ def build_spatial_dataloaders(
     batch_size: int,
     num_workers: int,
 ) -> Tuple[DataLoader, DataLoader, DataLoader]:
-    base_dataset = SpatioTemporalDataset(data_dir=data_dir, year_range=year_range, mode="train")
+    store = get_data_store(data_dir, year_range)
     train_ids = np.asarray(train_ids, dtype=np.int64)
     val_ids = np.asarray(val_ids, dtype=np.int64)
     test_ids = np.asarray(test_ids, dtype=np.int64)
 
     static_scaler = StandardScaler()
-    static_vals = base_dataset.static_df.loc[train_ids, STATIC_COLS].to_numpy()
+    static_vals = store.static_df.loc[train_ids, STATIC_COLS].to_numpy()
     static_scaler.fit(static_vals)
     static_scaler.scale_[static_scaler.scale_ == 0] = 1.0
-    dynamic_scaler = fit_dynamic_scaler_from_store(base_dataset.store, train_ids)
+    dynamic_scaler = fit_dynamic_scaler_from_store(store, train_ids)
 
     train_ds = SpatioTemporalDataset(
         data_dir=data_dir,
@@ -322,7 +329,7 @@ def build_spatial_dataloaders(
         batch_size=batch_size,
         shuffle=True,
         num_workers=actual_workers,
-        drop_last=True,
+        drop_last=False,
         **loader_kw,
     )
     val_loader = DataLoader(
@@ -343,7 +350,7 @@ def build_spatial_dataloaders(
 
 
 def build_model(args: argparse.Namespace, device: torch.device) -> HPA_UDE_Model:
-    model = HPA_UDE_Model(static_dim=13, dynamic_dim=9, hidden_dim=64)
+    model = HPA_UDE_Model(static_dim=13, dynamic_dim=9)
     model.to(device)
     if args.use_compile and hasattr(torch, "compile"):
         try:
@@ -553,8 +560,12 @@ def train_one_fold(
     )
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    optimization = load_settings("optimization")
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode="max", factor=0.5, patience=8, min_lr=1e-6
+        optimizer, mode="max",
+        factor=optimization["scheduler_factor"],
+        patience=optimization["scheduler_patience"],
+        min_lr=optimization["min_lr"],
     )
     best_path = checkpoints_dir / "best_model.pth"
     best_r2 = -float("inf")
@@ -625,7 +636,7 @@ def train_one_fold(
         else:
             no_improve += 1
 
-        if lr <= 1e-6 and no_improve >= 15:
+        if lr <= optimization["min_lr"] and no_improve >= optimization["early_stop_patience"]:
             print(f"INFO Early stopping fold {fold} at epoch {epoch}.")
             break
 
@@ -654,7 +665,7 @@ def save_run_config(args: argparse.Namespace, meta: pd.DataFrame) -> None:
     output_root = Path(args.output_root)
     payload = {
         "created_at": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "split_method": "spatial_block_holdout_by_grid_id",
+        "split_method": "buffered_spatial_block_holdout_by_grid_id",
         "n_blocks": int(args.n_blocks),
         "data_dir": args.data_dir,
         "output_root": args.output_root,
@@ -696,15 +707,22 @@ def main() -> None:
     ensure_dir(str(output_root / "splits"))
 
     year_range = (args.year_start, args.year_end)
-    base_dataset = SpatioTemporalDataset(data_dir=args.data_dir, year_range=year_range, mode="train")
+    store = get_data_store(args.data_dir, year_range)
     meta, fold_splits = create_or_load_splits(
-        base_dataset,
+        store,
         output_root,
         args.n_blocks,
         args.force_rebuild_splits,
+        args.buffer_km,
     )
 
     folds = args.folds if args.folds is not None else list(range(args.n_blocks))
+    if not folds or len(set(folds)) != len(folds) or any(fold not in fold_splits for fold in folds):
+        raise ValueError("Specify unique fold numbers within the configured block range.")
+    if not args.prepare_only and not args.benchmark_only and any(
+        (output_root / f"fold_{fold}" / "checkpoints" / "best_model.pth").exists() for fold in folds
+    ):
+        raise FileExistsError("A requested fold already has a checkpoint. Use a new output root.")
     print(f"INFO Prepared {args.n_blocks} spatial blocks for {len(meta)} grids.")
     print(f"INFO Folds to run: {folds}")
     if args.prepare_only:

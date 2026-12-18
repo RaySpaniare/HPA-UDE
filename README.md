@@ -1,197 +1,50 @@
-# HPA-UDE (Hydrology Physics-Aware Universal Differential Equation)
+# HPA-UDE
 
-This repository contains the source code used for soil-moisture modeling with the
-Hybrid Physics-AI Universal Differential Equation (HPA-UDE) framework. The model
-combines a static hypernetwork, a FiLM-conditioned Mamba temporal encoder, an
-ODE water-balance core, and optional symbolic regression.
+HPA-UDE estimates daily soil-water storage using a static hypernetwork, a temporal encoder, and a physical storage update with a neural residual.
 
 ## Data availability
 
-The five annual pre-processed spatiotemporal datasets used for model training and
-evaluation (2015-2019) are openly available on Zenodo:
+The public data records are [annual soil-moisture inputs](https://doi.org/10.5281/zenodo.19343205) and [cluster labels](https://doi.org/10.5281/zenodo.21918634). Check that upstream labels and priors are suitable for your intended spatial validation protocol.
 
-- https://doi.org/10.5281/zenodo.19343205
+## Setup
 
-The required cluster-label file (`Clustering_Results.csv`) is openly available
-in a separate Zenodo record:
+Install with `conda env create -f environment.yml` or `python -m pip install -r requirements.txt`. The supplied environment targets CUDA. The model includes a fallback when Mamba is unavailable.
 
-- https://doi.org/10.5281/zenodo.21918634
+Keep the experiment JSON, cluster CSV, input Parquet, and output directories outside the checkout. Set `HPA_UDE_CONFIG` to the JSON path and `HPA_UDE_CLUSTER_CSV` to the cluster file path. The cluster CSV needs `Grid_ID` and one-based `Cluster` labels. For independent spatial evaluation, use cluster labels and priors derived without held-out observations. The code validates label coverage. Provenance is supplied with the inputs.
 
-Both records and their files can be accessed without logging in.
+The external JSON has these sections:
 
-## Repository structure
+| Section | Keys |
+| --- | --- |
+| `data` | `year_start`, `year_end` for standard workflows, `sm_to_mm_scale` |
+| `model` | `hidden_dim`, `temporal_hidden_dim`, `mask_ratio`, `residual_logit_init`, `physics` |
+| `model.physics` | `cluster_physics_bias` with columns for conductivity, capacity, and drainage exponent, `ksat_scale`, `ksat_bounds`, `capacity_bounds`, `exponent_scale`, `exponent_offset`, `exponent_bounds`, `maximum_neural_drainage`, `initial_storage_fraction` |
+| `spatial_training` | `batch_size`, `num_workers`, `epochs`, `lr`, `weight_decay`, `spinup_days`, `seed`, `lambda_mass`, `lambda_flux`, `lambda_mono`, `physics_warmup`, `accum_steps` |
+| `optimization` | `scheduler_factor`, `scheduler_patience`, `min_lr`, `early_stop_patience`, `huber_beta`, `delta_alpha` |
+| `stratified_split` | `test_fraction`, `validation_fraction`, `seed` |
 
-- `train.py`: main training entry point.
-- `evaluate.py`: Train/Validation/Test evaluation and report export.
-- `buffered_spatial_holdout.py`: five-fold spatial-block holdout experiment.
-- `plot_spatial_holdout_boxplots.py`: Figure S10 spatial-holdout plots.
-- `dataset.py`: data loading, caching, normalization, and stratified splitting.
-- `dataset_config.py`: dataset fields and constants.
-- `model.py`: `GeoHyperNet`, `_ODEFunc`, and `HPA_UDE_Model`.
-- `model_components.py`: neural-network and physics components.
-- `losses.py`: physical and robust objective functions.
-- `trainers.py`: epoch-level training and validation.
-- `drought_indices_optimized.py`: drought-index preprocessing.
-- `symbolic_regression.py`: KAN symbolic regression and formula extraction.
-- `requirements.txt` and `environment.yml`: pinned environments.
+Annual inputs are named `Soil_Moisture_Data_<year>.parquet`. See `dataset_config.py` for the field names. Supply finite, aligned daily sequences and use `sm_to_mm_scale` to convert input soil moisture to millimetres. Precipitation and potential ET are in mm/day.
 
-## Data layout
+## Buffered spatial holdout
 
-Place the following files in one directory:
+Inspect the partition first. The example uses shell variables for experiment settings.
 
-```text
-/path/to/data/
-  Soil_Moisture_Data_2015.parquet
-  Soil_Moisture_Data_2016.parquet
-  Soil_Moisture_Data_2017.parquet
-  Soil_Moisture_Data_2018.parquet
-  Soil_Moisture_Data_2019.parquet
-  Clustering_Results.csv
+```sh
+python buffered_spatial_holdout.py --data_dir "$DATA_DIR" --output_root "$OUTPUT_DIR" \
+  --year_start "$YEAR_START" --year_end "$YEAR_END" --n_blocks "$BLOCKS" \
+  --buffer-km "$BUFFER_KM" --prepare_only
 ```
 
-Required columns are:
+For training, replace `--prepare_only` with `--skip_batch_benchmark`, or supply the benchmark sizes and step counts listed by `--help`. Optional `--folds` selects folds. Use a fresh output root when repeating a trained fold.
 
-- Static: `Clay`, `Sand`, `BD`, `OC`, `Porosity`, `Dem`, `Slope`,
-  `Lon`, and `Lat`.
-- Dynamic: `Pre`, `PET`, `LST`, and `LAI`.
-- Keys and target: `Grid_ID`, `Date`, and `SM`.
+Each fold reserves one spatial block for testing and the next block for validation. Rows too close to the test block are removed from validation. Rows within the specified spherical distance of the test or retained validation grids are removed from training. The audit CSVs list excluded rows as `Buffer`. Each fold fits both scalers on its training grids and writes checkpoints and metrics under `fold_<n>/`.
 
-If the cluster CSV is stored elsewhere, set `HPA_UDE_CLUSTER_CSV` to its
-absolute path.
+## Standard training and evaluation
 
-## Installation
+`python train.py --help` lists the required paths and training flags for the cluster-stratified workflow. `python evaluate.py --help` lists the checkpoint, input, spin-up, batching, and output flags for that workflow. For spatial evaluation use the fold-specific metrics produced by `buffered_spatial_holdout.py`. Retrain old checkpoints before comparing results because the physical update changed.
 
-Python 3.11.15 and a CUDA-enabled PyTorch build were used for the deposited
-environment. Linux or WSL2 with an NVIDIA CUDA toolchain is recommended because
-`mamba-ssm` may require platform-specific compiled extensions.
+For optional diagnostics, run `python symbolic_regression.py --help`.
 
-### Option 1: Conda
+## Daily storage accounting
 
-```bash
-conda env create -f environment.yml
-conda activate spatial-holdout-hpa-ude
-```
-
-### Option 2: pip
-
-Create and activate a clean Python 3.11 environment, then run:
-
-```bash
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
-```
-
-Confirm that the paper-configuration dependencies are available:
-
-```bash
-python -c "import torch, mamba_ssm, torchdiffeq, numba, pandarallel, sympy; print('dependency check: OK')"
-```
-
-The code contains limited fallbacks for diagnostic use, but the reported
-configuration requires `mamba-ssm` and `torchdiffeq`. Do not use the fallback
-Mamba encoder or fallback ODE integration when reproducing the reported results.
-
-## Standard train/evaluate workflow
-
-Run all commands from the repository root.
-
-### 1. Train and create the checkpoint
-
-```bash
-python train.py --data_dir /path/to/data --device cuda
-```
-
-Training creates the checkpoint expected by `evaluate.py` at:
-
-```text
-checkpoints/best_model.pth
-```
-
-The checkpoint is a generated training artifact and is not stored in Git. To
-obtain it, run the training command above. To evaluate a checkpoint stored at a
-different location, pass its path explicitly with `--checkpoint`.
-
-### 2. Evaluate
-
-```bash
-python evaluate.py \
-  --data_dir /path/to/data \
-  --checkpoint checkpoints/best_model.pth \
-  --spinup_days 365 \
-  --device cuda
-```
-For the final performance assessment reported in the manuscript, the full year 2015 is treated as the spin-up period (--spinup_days 365), and evaluation metrics are calculated over 2016–2019.
-
-Evaluation outputs are written to `results/`, including
-`metrics_summary.csv`, `metrics_summary.parquet`, and, unless disabled,
-`timeseries_predictions.parquet`.
-
-## Five-fold spatial-block holdout
-
-The spatial experiment orders grid cells along the dominant spatial extent and
-divides them into five contiguous blocks. In each fold, one block is held out
-for testing, the adjacent block is used for validation, and the other three
-blocks are used for training. Static and dynamic scalers are fitted only on the
-training cells in each fold.
-
-Inspect and cache the spatial partition without training:
-
-```bash
-python buffered_spatial_holdout.py \
-  --data_dir /path/to/data \
-  --output_root . \
-  --prepare_only
-```
-
-Run the complete five-fold experiment:
-
-```bash
-python buffered_spatial_holdout.py \
-  --data_dir /path/to/data \
-  --output_root . \
-  --device cuda
-```
-
-To run selected folds, add, for example, `--folds 0 1`. Each fold writes its
-checkpoint, predictions, loss history, and metrics under
-`fold_<n>/checkpoints/` and `fold_<n>/results/`.
-
-After all five folds have completed, generate Figure S10 and its plotting data:
-
-```bash
-python plot_spatial_holdout_boxplots.py
-```
-
-The plotting script reads `fold_0/results/metrics_summary.csv` through
-`fold_4/results/metrics_summary.csv` and writes JPG, PDF, and CSV outputs to
-`figures/`.
-
-## Optional preprocessing and symbolic regression
-
-```bash
-python drought_indices_optimized.py --data_dir /path/to/data
-python symbolic_regression.py \
-  --data_dir /path/to/data \
-  --model_path checkpoints/best_model.pth
-```
-
-## Model outputs and units
-
-- Soil-moisture states (`pred_sm` and `pred_phy`): mm.
-- Flux terms (`E_act`, `D_flux`, precipitation, and PET): mm/day.
-- `evaluate.py` reports RMSE, MAE, Bias, and ubRMSE in volumetric water
-  content scale (cm3/cm3) by dividing the internal millimetre-scale errors by
-  100.
-
-## Reproducibility notes
-
-- The standard Train/Validation/Test workflow uses cluster-stratified splitting.
-- The spatial-transfer experiment uses the five-fold contiguous spatial-block
-  design described above.
-- Random seeds are controlled through `--seed` (default: 42).
-- Batch-size benchmarking is enabled in the spatial-holdout workflow; use
-  `--fixed_batch_size` when the reported fixed batch size must be retained.
-- Run `python -m compileall .` after downloading the repository to verify that
-  all Python modules are syntactically valid.
-- On Windows, data-loader workers are reduced for stability. Linux is
-  recommended for the exact Mamba/CUDA environment.
+The physical trajectory satisfies `S_end - S_start = P - actual_ET - total_drainage` for the lagged forcing used in that step. Actual ET is bounded by both PET and available water. Total drainage includes overflow above capacity. Both reported storage series are bounded by zero and the learned capacity. The neural residual adjusts the final prediction, so the returned ET and drainage describe the physical trajectory `pred_phy`.

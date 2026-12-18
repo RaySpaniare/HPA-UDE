@@ -1,5 +1,4 @@
 import argparse
-import glob
 import os
 import platform
 from datetime import datetime
@@ -8,6 +7,8 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 import torch
+
+from dataset_config import load_settings
 from torch import nn
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
@@ -20,17 +21,6 @@ from utils import (
     ensure_dir,
     unpack_batch,
 )
-
-
-def _default_data_dir() -> str:
-    """Find a reasonable default data directory by scanning parquet files."""
-    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    matches = sorted(
-        glob.glob(os.path.join(repo_root, "**", "Soil_Moisture_Data_2015.parquet"), recursive=True)
-    )
-    if matches:
-        return os.path.dirname(matches[0])
-    return os.path.join(repo_root, "data")
 
 
 class IndexedDataset(Dataset):
@@ -165,6 +155,7 @@ def _build_metrics_rows(
     result: Dict[str, Any],
     spinup_days: int,
 ) -> List[Dict[str, Any]]:
+    sm_to_mm_scale = float(load_settings("data")["sm_to_mm_scale"])
     """Build per-grid metric rows from one split result."""
     pred = result["pred"]
     obs = result["obs"]
@@ -190,7 +181,7 @@ def _build_metrics_rows(
         # Convert error metrics to volumetric water content (cm3/cm3) via 0-10 cm scaling.
         for err_key in ["RMSE", "MAE", "Bias", "ubRMSE"]:
             if err_key in metrics and pd.notna(metrics[err_key]):
-                metrics[err_key] = float(metrics[err_key]) / 100.0
+                metrics[err_key] = float(metrics[err_key]) / sm_to_mm_scale
 
         rows.append({
             "Grid_ID": int(grid_ids[i]),
@@ -209,7 +200,7 @@ def _build_metrics_rows(
 def _build_timeseries_df(
     result: Dict[str, Any],
     spinup_days: int,
-    year_range: Tuple[int, int] = (2015, 2019),
+    year_range: Optional[Tuple[int, int]] = None,
     base_dataset: Optional[SpatioTemporalDataset] = None,
 ) -> pd.DataFrame:
     """Build test-set timeseries DataFrame in a memory-friendly vectorized way."""
@@ -231,7 +222,10 @@ def _build_timeseries_df(
             dates = pd.to_datetime(sample_dates)
 
     if dates is None:
-        # Fallback: generate dates from year_range
+        if year_range is None:
+            settings = load_settings("data")
+            year_range = (settings["year_start"], settings["year_end"])
+        # Fallback: generate dates from the configured period
         start = pd.Timestamp(f"{year_range[0]}-01-01")
         dates = pd.date_range(start, periods=t_full, freq="D")
     dates = pd.to_datetime(dates)
@@ -311,7 +305,7 @@ def evaluate_and_save(
     spinup_days: int,
     results_dir: str,
     adjoint: bool = False,
-    year_range: Tuple[int, int] = (2015, 2019),
+    year_range: Optional[Tuple[int, int]] = None,
     save_timeseries: bool = True,
 ) -> None:
     """
@@ -403,18 +397,19 @@ def main() -> None:
     parser.add_argument(
         "--data_dir",
         type=str,
-        default=_default_data_dir(),
+        required=True,
     )
-    parser.add_argument("--batch_size", type=int, default=64)
-    parser.add_argument("--num_workers", type=int, default=4)
-    parser.add_argument("--spinup_days", type=int, default=365)
+    parser.add_argument("--batch_size", type=int, required=True)
+    parser.add_argument("--num_workers", type=int, required=True)
+    parser.add_argument("--spinup_days", type=int, required=True)
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument(
         "--checkpoint",
         type=str,
-        default=os.path.join(os.path.dirname(__file__), "checkpoints", "best_model.pth"),
+        required=True,
     )
     parser.add_argument("--skip_timeseries", action="store_true", help="Skip timeseries_predictions export")
+    parser.add_argument("--output_dir", required=True)
     args = parser.parse_args()
     num_workers = 0 if platform.system().lower().startswith("win") else args.num_workers
 
@@ -445,7 +440,6 @@ def main() -> None:
     model = HPA_UDE_Model(
         static_dim=13,
         dynamic_dim=9,
-        hidden_dim=64,
     )
     model.set_dyn_stats(
         test_loader.dataset.dynamic_scaler.mean_,
@@ -455,7 +449,7 @@ def main() -> None:
     model.to(device)
     model.load_state_dict(torch.load(args.checkpoint, map_location=device))
 
-    results_dir = os.path.join(os.path.dirname(__file__), "results")
+    results_dir = args.output_dir
     evaluate_and_save(
         model,
         loaders,

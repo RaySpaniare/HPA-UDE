@@ -13,32 +13,6 @@ from torch import nn
 
 # ==================== JIT-Optimized Euler Integration ====================
 @torch.jit.script
-def _euler_step(
-    s: torch.Tensor,
-    p_t: torch.Tensor,
-    pet_t: torch.Tensor,
-    alpha_t: torch.Tensor,
-    d_nn_t: torch.Tensor,
-    k_sat: torch.Tensor,
-    s_max: torch.Tensor,
-    c_exp: torch.Tensor,
-) -> torch.Tensor:
-    """Single Euler integration step with unit and boundary safeguards."""
-    # Actual evapotranspiration = PET * efficiency
-    e_act = pet_t * alpha_t
-    # Clamp relative saturation to allow mild ponding and avoid instability.
-    s_ratio = torch.clamp(s / s_max, 0.0, 1.2)
-    d_term = k_sat * torch.pow(s_ratio, c_exp) + d_nn_t
-    # Water balance in mm units
-    s_new = s + p_t - e_act - d_term
-    # Soft non-negativity with a small floor to avoid divide-by-zero.
-    s_new = F.relu(s_new - 0.01) + 0.01
-    # Hard upper bound for physically plausible storage.
-    s_new = torch.minimum(s_new, s_max * 1.2)
-    return s_new
-
-
-@torch.jit.script
 def euler_integrate_jit(
     p: torch.Tensor,
     pet: torch.Tensor,
@@ -48,22 +22,27 @@ def euler_integrate_jit(
     s_max: torch.Tensor,
     s0: torch.Tensor,
     c_exp: torch.Tensor,
-) -> torch.Tensor:
-    """JIT Euler integration with preallocated output (no dynamic list)."""
-    bsz = p.size(0)
-    steps = p.size(1)
-    # Preallocate to avoid append + stack overhead.
-    outputs = torch.empty(bsz, steps, device=p.device, dtype=p.dtype)
-    s = s0
-
-    for t in range(steps):
-        s = _euler_step(
-            s, p[:, t], pet[:, t], alpha[:, t], d_nn[:, t],
-            k_sat, s_max, c_exp
-        )
-        outputs[:, t] = s
-
-    return outputs
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return end-of-day storage and actual ET/total drainage in mm."""
+    storage = torch.empty_like(p)
+    flux = p.new_empty((p.size(0), p.size(1), 2))
+    s = torch.minimum(s0.clamp_min(0), s_max)
+    for t in range(p.size(1)):
+        available = s + p[:, t]
+        et = torch.minimum(pet[:, t] * alpha[:, t], available)
+        remaining = available - et
+        wet = s > 0
+        saturation = torch.where(wet, s / s_max, torch.ones_like(s))
+        physical_drainage = torch.where(wet, k_sat * saturation.pow(c_exp), torch.zeros_like(s))
+        potential_drainage = physical_drainage + d_nn[:, t]
+        drainage = torch.minimum(potential_drainage, remaining)
+        remaining = remaining - drainage
+        overflow = (remaining - s_max).clamp_min(0)
+        s = torch.minimum(remaining, s_max)
+        storage[:, t] = s
+        flux[:, t, 0] = et
+        flux[:, t, 1] = drainage + overflow
+    return storage, flux
 
 
 # ==================== KAN Components ====================
@@ -361,11 +340,12 @@ class PhysicsHead(nn.Module):
     Improvements:
     - Adds a 2-layer shared trunk to improve flux estimation quality.
     - alpha_et in [0, 1] via sigmoid.
-    - d_nn in [0, 50] mm/day via softplus + clamp.
+    - d_nn in [0, configured maximum] mm/day via softplus + clamp.
     """
 
-    def __init__(self, hidden_dim: int) -> None:
+    def __init__(self, hidden_dim: int, maximum_drainage: float) -> None:
         super().__init__()
+        self.maximum_drainage = maximum_drainage
         mid_dim = hidden_dim // 2
         self.shared = nn.Sequential(
             nn.Linear(hidden_dim, mid_dim),
@@ -384,5 +364,5 @@ class PhysicsHead(nn.Module):
         feat = self.shared(h)
         alpha_et = torch.sigmoid(self.alpha_head(feat))
         # d_nn non-negative and upper bounded for numerical safety.
-        d_nn = torch.clamp(F.softplus(self.drain_head(feat)), max=50.0)
+        d_nn = torch.clamp(F.softplus(self.drain_head(feat)), max=self.maximum_drainage)
         return alpha_et, d_nn

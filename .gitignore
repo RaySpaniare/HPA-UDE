@@ -13,3 +13,15 @@ batch_benchmark.json
 spatial_block_assignments.csv
 spatial_block_holdout_metrics_all_folds.csv
 spatial_block_holdout_metrics_summary_by_split.csv
+
+# Private inputs, settings and generated outputs
+data/
+outputs/
+splits/
+run_config.json
+*.json
+*.parquet
+*.pkl
+*.pth
+*.pt
+*.npz

@@ -247,7 +247,7 @@ def evaluate_formula_kan(model: SymbolicKAN, X: np.ndarray, y: np.ndarray) -> Di
 def extract_model_kan_info(model_path: str, device: str = "cpu") -> Dict:
     """Extract feature importance + activation curve of soil_kan / terrain_kan from trained HPA-UDE"""
     from model import HPA_UDE_Model
-    model = HPA_UDE_Model(static_dim=13, dynamic_dim=9, hidden_dim=64)
+    model = HPA_UDE_Model(static_dim=13, dynamic_dim=9)
     model.load_state_dict(torch.load(model_path, map_location=device, weights_only=True))
     model.eval()
 
@@ -303,16 +303,16 @@ def main():
     """KAN The main process of native symbolic regression: training → evaluation → extraction formula → feature importance → interpretability"""
     import argparse
     parser = argparse.ArgumentParser(description="Native KAN Symbolic Regression")
-    parser.add_argument("--data_dir", type=str, default=os.path.join(os.path.dirname(__file__), "drought_analysis_gpu"))
-    parser.add_argument("--output_dir", type=str, default=os.path.join(os.path.dirname(__file__), "symbolic_results"))
-    parser.add_argument("--model_path", type=str, default=None)
-    parser.add_argument("--degree", type=int, default=4)
-    parser.add_argument("--epochs", type=int, default=500)
-    parser.add_argument("--lr", type=float, default=1e-3)
-    parser.add_argument("--l1_lambda", type=float, default=0.001)
-    parser.add_argument("--prune_threshold", type=float, default=0.01)
+    parser.add_argument("--data_dir", type=str, required=True)
+    parser.add_argument("--output_dir", type=str, required=True)
+    parser.add_argument("--model_path", type=str, required=True)
+    parser.add_argument("--degree", type=int, required=True)
+    parser.add_argument("--epochs", type=int, required=True)
+    parser.add_argument("--lr", type=float, required=True)
+    parser.add_argument("--l1_lambda", type=float, required=True)
+    parser.add_argument("--prune_threshold", type=float, required=True)
     parser.add_argument("--no_interaction", action="store_true")
-    parser.add_argument("--max_samples", type=int, default=50000)
+    parser.add_argument("--max_samples", type=int, required=True)
     args = parser.parse_args()
     os.makedirs(args.output_dir, exist_ok=True)
 

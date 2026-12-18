@@ -13,6 +13,8 @@ from typing import Iterable, Optional, Tuple
 
 import numpy as np
 import torch
+
+from dataset_config import load_settings
 import torch.nn.functional as F
 from torch import nn
 from torch.amp import GradScaler, autocast
@@ -109,6 +111,7 @@ def finetune_one_epoch(
     3. Support gradient accumulation (accum_steps > 1).
     4. Use model-returned flux terms for physical losses.
     """
+    optimization = load_settings("optimization")
     model.train()
     total_loss, total_count, step_i = 0.0, 0, 0
     all_pred, all_obs = [], []
@@ -143,7 +146,11 @@ def finetune_one_epoch(
             pred_eval = pred[:, spinup_days:] if pred.size(1) > spinup_days else pred
             y_eval = y[:, spinup_days:] if y.size(1) > spinup_days else y
 
-            loss_mse = calc_weighted_huber_loss(pred_eval, y_eval)
+            loss_mse = calc_weighted_huber_loss(
+                pred_eval, y_eval,
+                huber_beta=optimization["huber_beta"],
+                delta_alpha=optimization["delta_alpha"],
+            )
             loss_mass = loss_flux = torch.tensor(0.0, device=device)
 
             # Physical losses from model-computed true fluxes.
